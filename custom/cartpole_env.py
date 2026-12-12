@@ -1,27 +1,8 @@
-"""Point-mass cart-pole: an outer position PID and an inner angle PD.
-
-Install: python -m pip install numpy matplotlib pillow gymnasium
-Run:     python cartpole_custom.py
-Animate: python cartpole_custom.py --render
-Faster:  python cartpole_custom.py --render --speed 4
-No I:    python cartpole_custom.py --render --no-i
-No D:    python cartpole_custom.py --render --no-d
-P only:  python cartpole_custom.py --render --no-i --no-d
-GIF:     python cartpole_custom.py --save-gif cartpole.gif
-
-The state is (p, p_dot, alpha, alpha_dot). Alpha is measured from upward,
-positive when the pole leans right. This balances near upright, it is not
-a swing-up controller. The default run starts at p=0.25 m, alpha=8 degrees.
-This custom Gymnasium Env uses the point-mass model from the report, rather
-than changing the discrete actions or rod physics of built-in CartPole-v1.
-"""
+"""Point-mass CartPole environment with a continuous force input."""
 
 from __future__ import annotations
 
-import argparse
-from dataclasses import dataclass, asdict, replace
-import json
-from pathlib import Path
+from dataclasses import dataclass
 import time as wall_time
 
 import gymnasium as gym
@@ -189,82 +170,27 @@ class PointMassCartPole(gym.Env):
             self._wall_start = None
 
 
-@dataclass(frozen=True)
-class Gains:
-    angle_p: float
-    angle_d: float
-    position_p: float   # Coefficients in u = K*alpha + D*omega + kp*p + kd*v + ki*z
-    position_d: float
-    position_i: float
-
-
-def design_gains(par, rates=(1.0, 1.2, 2.0, 3.0, 4.0)):
-    """Match the nominal continuous-force rod model to five chosen poles."""
-    rates = np.asarray(rates, dtype=float)
-    if rates.shape != (5,) or np.any(rates <= 0):
-        raise ValueError("Choose five positive pole rates.")
-    _, a1, a2, a3, a4, a5 = np.poly(-rates)
-    M, m, l, g = par.M, par.m, par.length, par.g
-    ki = M * l * a5 / g
-    kp = M * l * a4 / g
-    kd = (M * l * a3 + l * ki) / g
-    D = M * l * a1 + l * kd
-    K = M * l * a2 + (M + m) * g + l * kp
-    return Gains(K, D, kp, kd, ki)
-
-
-class CascadedPID:
-    """Position PID -> reference lean; angle PD -> force.
-
-    Position error e_p = -p; position integral I_p = -z.
-    alpha_ref = -(kp*p + kd*v + ki*z)/K.
-    u_raw = K*(alpha - alpha_ref) + D*omega.
-    """
-    def __init__(self, par, gains):
-        self.par, self.gains = par, gains
-        self.z = 0.0
-
-    def reset(self):
-        self.z = 0.0
-
-    def action(self, state):
-        p, v, alpha, omega = state
-        k = self.gains
-        alpha_ref = -(k.position_p * p + k.position_d * v + k.position_i * self.z) / k.angle_p
-        raw = k.angle_p * (alpha - alpha_ref) + k.angle_d * omega
-        force = float(np.clip(raw, -self.par.force_limit, self.par.force_limit))
-        # Integrate after computing u.
-        would_push_further = (raw - force) * (k.position_i * p) > 0
-        if k.position_i != 0 and not would_push_further:
-            self.z += self.par.dt * p
-        return np.array([force], dtype=np.float64)
-
-
-def simulate(par, initial, duration=15.0, render=False, bias=0.0, playback_speed=1.0,
-             no_i=False, no_d=False):
-    env = PointMassCartPole(par, duration, "human" if render else None, bias, playback_speed)
-    gains = design_gains(par)
-    # disable terms without retuning the remaining gains.
-    if no_i:
-        gains = replace(gains, position_i=0.0)
-    if no_d:
-        gains = replace(gains, angle_d=0.0, position_d=0.0)
-    controller = CascadedPID(par, gains)
-    state, _ = env.reset(seed=None, options={"state": initial})
-    states, forces = [state.copy()], []
-    terminated = False
+def run_simulation(controller, par, initial, duration=15.0, render=False,
+                   bias=0.0, playback_speed=1.0):
+    """Apply controller.action(state) to the nonlinear environment at each sample."""
+    env = PointMassCartPole(
+        par, duration, "human" if render else None, bias, playback_speed
+    )
+    forces = []
     try:
+        state, _ = env.reset(options={"state": initial})
+        states = [state.copy()]
         while True:
             action = controller.action(state)
             state, _, terminated, truncated, info = env.step(action)
-            forces.append(info["force"])
             states.append(state.copy())
+            forces.append(info["force"])
             if terminated or truncated:
                 break
     finally:
         env.close()
     time = np.arange(len(states)) * par.dt
-    return time, np.asarray(states), np.asarray(forces), terminated, gains
+    return time, np.asarray(states), np.asarray(forces), terminated
 
 
 def save_plots(time, states, forces, destination):
@@ -300,55 +226,3 @@ def save_gif(time, states, par, destination, playback_speed=1.0):
     plt.close(fig)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--render", action="store_true", help="Show animation.")
-    parser.add_argument("--no-i", action="store_true",
-                        help="Disable position integral.")
-    parser.add_argument("--no-d", action="store_true",
-                        help="Disable both derivative terms.")
-    parser.add_argument("--speed", type=float, default=1.0,
-                        help="Live/GIF playback multiplier; e.g. 4 plays four times faster.")
-    parser.add_argument("--save-gif", type=Path, help="Save a GIF.")
-    parser.add_argument("--seconds", type=float, default=15.0)
-    parser.add_argument("--angle", type=float, default=8.0, help="Initial angle in degrees.")
-    parser.add_argument("--position", type=float, default=0.25, help="Initial position in metres.")
-    parser.add_argument("--bias", type=float, default=0.0, help="Constant external force in newtons.")
-    parser.add_argument("--outdir", type=Path, default=Path("cartpole_results"))
-    args = parser.parse_args()
-    if not np.isfinite(args.speed) or args.speed <= 0:
-        parser.error("--speed must be finite and positive.")
-    par = Parameters()
-    initial = [args.position, 0.0, np.deg2rad(args.angle), 0.0]
-    time, states, forces, failed, gains = simulate(
-        par, initial, args.seconds, args.render, args.bias, args.speed,
-        no_i=args.no_i, no_d=args.no_d)
-    args.outdir.mkdir(parents=True, exist_ok=True)
-    save_plots(time, states, forces, args.outdir / "cartpole_response.png")
-    # A force is defined on an interval; the last state has no subsequent force.
-    data = np.column_stack((time, states, np.r_[forces, np.nan]))
-    np.savetxt(args.outdir / "trajectory.csv", data, delimiter=",", comments="",
-               header="time_s,p_m,velocity_m_s,alpha_rad,omega_rad_s,force_N")
-    summary = {
-        "parameters": asdict(par), "gains": asdict(gains),
-        "controller": {"integral_enabled": not args.no_i,
-                       "derivative_enabled": not args.no_d},
-        "duration_s": float(time[-1]), "terminated_by_failure": failed,
-        "final_state": states[-1].tolist(),
-        "max_abs_position_m": float(np.max(np.abs(states[:, 0]))),
-        "max_abs_angle_deg": float(np.rad2deg(np.max(np.abs(states[:, 2])))),
-        "max_abs_force_N": float(np.max(np.abs(forces))),
-    }
-    (args.outdir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2))
-    if args.save_gif:
-        args.save_gif.parent.mkdir(parents=True, exist_ok=True)
-        save_gif(time, states, par, args.save_gif, args.speed)
-    if failed:
-        reason = ("Removing I or D may destabilize the controller."
-                  if args.no_i or args.no_d else "Try a smaller initial tilt.")
-        raise SystemExit("Balance failed: cart or angle limit exceeded. " + reason)
-
-
-if __name__ == "__main__":
-    main()
